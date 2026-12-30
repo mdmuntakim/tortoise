@@ -42,8 +42,11 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p weights
-          ./build/tortoise-train --seconds $(( MINUTES * 60 )) --epochs 40 --seed ${{ github.run_number }} --out weights/tortoise.nnue | tee train.log
+          status=0
+          ./build/tortoise-train --seconds $(( MINUTES * 60 )) --epochs 40 --seed ${{ github.run_number }} --out weights/tortoise.nnue 2>&1 | tee train.log || status=$?
+          echo "::notice::$(grep '^games' train.log)"
           echo "::notice::$(grep RESULT train.log)"
+          if [ "$status" != 0 ]; then echo "::error::trainer exit $status: $(tail -n 3 train.log | tr '\n' ' ')"; exit "$status"; fi
 
       - name: Install referee
         run: pip install chess
@@ -51,7 +54,7 @@ jobs:
       - name: Trained network against the handcrafted score
         run: |
           set -o pipefail
-          python3 tools/match.py --a ./build/tortoise --a-option EvalFile=weights/tortoise.nnue --b ./build/tortoise --b-option EvalFile=none --games "$GAMES" --movetime "$MOVETIME" --pgn selfmatch.pgn | tee selfmatch.log
+          python3 tools/match.py --a ./build/tortoise --a-option EvalFile=weights/tortoise.nnue --b ./build/tortoise --b-option EvalFile=none --games "$GAMES" --movetime "$MOVETIME" --pgn selfmatch.pgn 2>&1 | tee selfmatch.log || { echo "::error::$(tail -n 3 selfmatch.log | tr '\n' ' ')"; exit 1; }
           echo "::notice::Network vs handcrafted: $(tail -1 selfmatch.log)"
 
       - name: Against Stockfish 19 (testing only, never used for training)
@@ -61,7 +64,7 @@ jobs:
           echo '9defc0d4e55d49c65a6d042f3e571a39fcea499ade6dbe741b53b8c65e03611f  sf.tar.gz' | sha256sum -c -
           mkdir sfx && tar xzf sf.tar.gz -C sfx
           SF=$(find sfx -type f -name 'stockfish*' -perm -u+x | head -1)
-          python3 tools/match.py --a ./build/tortoise --a-option EvalFile=weights/tortoise.nnue --b "$SF" --games "$GAMES" --movetime "$MOVETIME" --pgn stockfish.pgn | tee stockfish.log
+          python3 tools/match.py --a ./build/tortoise --a-option EvalFile=weights/tortoise.nnue --b "$SF" --games "$GAMES" --movetime "$MOVETIME" --pgn stockfish.pgn 2>&1 | tee stockfish.log || { echo "::error::SF=$SF $(tail -n 3 stockfish.log | tr '\n' ' ')"; exit 1; }
           echo "::notice::Tortoise vs Stockfish 19: $(tail -1 stockfish.log)"
 
       - uses: actions/upload-artifact@v4

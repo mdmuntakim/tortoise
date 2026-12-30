@@ -10,6 +10,19 @@ namespace tortoise {
 
 namespace {
 constexpr int MVV_LVA[PIECE_TYPE_NB] = {0, 100, 320, 330, 500, 900, 20000};
+
+inline int16_t score_to_tt(Value s, int ply) {
+    if (s >= VALUE_MATE_IN_MAX_PLY) s += ply;
+    else if (s <= -VALUE_MATE_IN_MAX_PLY) s -= ply;
+    return static_cast<int16_t>(std::clamp<Value>(s, -32000, 32000));
+}
+
+inline Value score_from_tt(int16_t s, int ply) {
+    Value v = s;
+    if (v >= VALUE_MATE_IN_MAX_PLY) v -= ply;
+    else if (v <= -VALUE_MATE_IN_MAX_PLY) v += ply;
+    return v;
+}
 }
 
 Searcher::Searcher(size_t hash_mb) {
@@ -33,7 +46,7 @@ int64_t Searcher::now_ms() const {
 bool Searcher::time_up() const {
     if (stop_.load(std::memory_order_relaxed)) return true;
     if (hard_limit_ms_ > 0 && (nodes_ & 1023) == 0 && now_ms() - start_ms_ >= hard_limit_ms_) {
-        stop_.store(true, std::memory_order_relaxed);  // unwind the whole tree
+        stop_.store(true, std::memory_order_relaxed);
         return true;
     }
     return false;
@@ -73,7 +86,7 @@ Value Searcher::quiescence(Board& board, Value alpha, Value beta, int ply) {
     board.generate_legal_moves(list, !in_check);
     if (list.count == 0) {
         if (in_check) return -VALUE_MATE + ply;
-        return alpha;  // no captures left: the standing score holds
+        return alpha;
     }
 
     std::array<int, MAX_MOVES> scores{};
@@ -87,9 +100,9 @@ Value Searcher::quiescence(Board& board, Value alpha, Value beta, int ply) {
         std::swap(scores[i], scores[best]);
 
         Move m = list.moves[i];
-        if (!in_check && stand_pat + 900 < alpha && m.type() != PROMOTION) {
+        if (!in_check && m.type() != PROMOTION) {
             Piece cap = board.piece_on(m.to());
-            if (cap != NO_PIECE && stand_pat + MVV_LVA[type_of(cap)] + 150 <= alpha) continue;
+            if (cap != NO_PIECE && stand_pat + MVV_LVA[type_of(cap)] + 180 <= alpha) continue;
         }
 
         StateInfo st;
@@ -122,20 +135,20 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
     if (tte.key == board.key()) {
         tt_move = tte.best_move;
         if (!pv_node && tte.depth >= depth) {
-            if (tte.bound == 1) return tte.score;
-            if (tte.bound == 3 && tte.score >= beta) return tte.score;
-            if (tte.bound == 2 && tte.score <= alpha) return tte.score;
+            Value tt_score = score_from_tt(tte.score, ply);
+            if (tte.bound == 1) return tt_score;
+            if (tte.bound == 3 && tt_score >= beta) return tt_score;
+            if (tte.bound == 2 && tt_score <= alpha) return tt_score;
         }
     }
 
     Value static_eval = in_check ? -VALUE_INFINITE : NNUE::evaluate(board);
 
-    if (!pv_node && !in_check && depth <= 3 && std::abs(beta) < VALUE_MATE_IN_MAX_PLY) {
-        Value margin = 120 * depth;
+    if (!pv_node && !in_check && depth <= 4 && std::abs(beta) < VALUE_MATE_IN_MAX_PLY) {
+        Value margin = 85 * depth;
         if (static_eval - margin >= beta) return static_eval;
     }
 
-    // No null move in pawn endings, where passing can be better than any move.
     bool has_pieces = board.pieces(board.side_to_move()) != (board.pieces(board.side_to_move(), PAWN) | board.pieces(board.side_to_move(), KING));
     if (allow_null && has_pieces && !pv_node && !in_check && depth >= 3 && ply > 0 && static_eval >= beta) {
         StateInfo nst;
@@ -158,6 +171,10 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
     Move best_move = list.moves[0];
     uint8_t bound = 2;
     int searched = 0;
+    int quiet_searched = 0;
+
+    bool can_futility = !pv_node && !in_check && depth <= 2 && std::abs(alpha) < VALUE_MATE_IN_MAX_PLY;
+    Value futility_margin = 110 * depth;
 
     for (int i = 0; i < list.count; ++i) {
         int best_idx = i;
@@ -170,6 +187,14 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
         bool is_capture = (board.piece_on(m.to()) != NO_PIECE) || (m.type() == EN_PASSANT);
         bool is_quiet = !is_capture && (m.type() != PROMOTION);
 
+        if (is_quiet && searched > 0 && !pv_node && !in_check) {
+            if (depth <= 2 && quiet_searched >= (3 + depth * 5)) continue;
+            if (can_futility && static_eval + futility_margin <= alpha) {
+                quiet_searched++;
+                continue;
+            }
+        }
+
         StateInfo st;
         board.do_move(m, st);
         bool gives_chk = board.in_check();
@@ -179,8 +204,9 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
             score = -alpha_beta(board, -beta, -alpha, depth - 1, ply + 1, true);
         } else {
             int reduction = 0;
-            if (depth >= 3 && searched >= 4 && is_quiet && !in_check && !gives_chk) {
-                reduction = 1 + (searched > 10 ? 1 : 0);
+            if (depth >= 3 && searched >= 3 && is_quiet && !in_check && !gives_chk) {
+                reduction = 1 + (depth >= 6 ? 1 : 0) + (searched >= 10 ? 1 : 0);
+                reduction = std::min(reduction, depth - 2);
             }
             score = -alpha_beta(board, -alpha - 1, -alpha, depth - 1 - reduction, ply + 1, true);
             if (score > alpha && reduction > 0) {
@@ -194,6 +220,7 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
 
         if (stop_.load(std::memory_order_relaxed)) return 0;
         searched++;
+        if (is_quiet) quiet_searched++;
 
         if (score > best_score) {
             best_score = score;
@@ -208,7 +235,9 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
                             killers_[ply][1] = killers_[ply][0];
                             killers_[ply][0] = m;
                         }
-                        history_[board.side_to_move()][m.from()][m.to()] += depth * depth;
+                        int& h = history_[board.side_to_move()][m.from()][m.to()];
+                        int bonus = depth * depth;
+                        h += bonus - (h * bonus) / 16384;
                     }
                     break;
                 }
@@ -218,7 +247,7 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
 
     tte.key = board.key();
     tte.best_move = best_move;
-    tte.score = static_cast<int16_t>(std::clamp<Value>(best_score, -32000, 32000));
+    tte.score = score_to_tt(best_score, ply);
     tte.eval = static_cast<int16_t>(std::clamp<Value>(static_eval, -32000, 32000));
     tte.depth = static_cast<uint8_t>(std::clamp(depth, 0, 255));
     tte.bound = bound;
@@ -251,15 +280,27 @@ SearchInfo Searcher::search(Board& board, const SearchLimits& limits) {
 
     int max_d = limits.infinite ? MAX_PLY - 2 : std::min(limits.depth, MAX_PLY - 2);
     for (int d = 1; d <= max_d; ++d) {
-        Value alpha = -VALUE_INFINITE;
-        Value beta = VALUE_INFINITE;
-        if (d >= 4) {
-            alpha = info.score - 45;
-            beta = info.score + 45;
-        }
-        Value score = alpha_beta(board, alpha, beta, d, 0, true);
-        if (!stop_.load(std::memory_order_relaxed) && (score <= alpha || score >= beta)) {
-            score = alpha_beta(board, -VALUE_INFINITE, VALUE_INFINITE, d, 0, true);
+        Value delta = 40;
+        Value alpha = (d >= 4) ? std::max<Value>(-VALUE_INFINITE, info.score - delta) : -VALUE_INFINITE;
+        Value beta = (d >= 4) ? std::min<Value>(VALUE_INFINITE, info.score + delta) : VALUE_INFINITE;
+        Value score = 0;
+
+        while (true) {
+            score = alpha_beta(board, alpha, beta, d, 0, true);
+            if (stop_.load(std::memory_order_relaxed)) break;
+            if (score <= alpha && alpha > -VALUE_INFINITE) {
+                alpha = std::max<Value>(-VALUE_INFINITE, score - delta);
+                delta *= 2;
+            } else if (score >= beta && beta < VALUE_INFINITE) {
+                beta = std::min<Value>(VALUE_INFINITE, score + delta);
+                delta *= 2;
+            } else {
+                break;
+            }
+            if (delta > 1200) {
+                alpha = -VALUE_INFINITE;
+                beta = VALUE_INFINITE;
+            }
         }
         if (stop_.load(std::memory_order_relaxed)) break;
 

@@ -412,10 +412,13 @@ void Board::generate_pseudo_legal_moves(MoveList& list, bool captures_only) cons
 }
 
 bool Board::is_legal(Move m) const {
-    Board copy = *this;
+    Board* self = const_cast<Board*>(this);
     StateInfo st;
-    copy.do_move(m, st);
-    return !copy.is_square_attacked(copy.king_square(side_), side_);
+    Color us = side_;
+    self->do_move(m, st);
+    bool ok = !self->is_square_attacked(self->king_square(us), ~us);
+    self->undo_move(m);
+    return ok;
 }
 
 void Board::generate_legal_moves(MoveList& list, bool captures_only) const {

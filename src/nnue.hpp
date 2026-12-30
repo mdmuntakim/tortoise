@@ -6,10 +6,10 @@
 
 namespace tortoise {
 
-// Original small network: 768 piece-square inputs seen from each side -> 32 -> 1.
+// Residual perspective-accumulator NNUE: 768 piece-square inputs per side -> 128 -> 1.
 // It corrects the handcrafted score, so an all-zero network is exactly that score.
 constexpr int NNUE_INPUT_SIZE = 768;
-constexpr int NNUE_HIDDEN_SIZE = 32;
+constexpr int NNUE_HIDDEN_SIZE = 128;
 constexpr float NNUE_SCALE = 400.0f;
 
 struct NNUEWeights {

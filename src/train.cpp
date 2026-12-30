@@ -1,5 +1,5 @@
-// Self-play on all cores, then train the network on the games' positions.
-// The net is kept only if it predicts unseen games better than the handcrafted score.
+// Self-play on all cores across iterative generations, then train the residual NNUE.
+// The net is kept only if it predicts unseen games better than the classical score.
 #include "board.hpp"
 #include "nnue.hpp"
 #include "search.hpp"
@@ -22,6 +22,7 @@ namespace {
 
 constexpr int H = NNUE_HIDDEN_SIZE;
 constexpr float C = 0.0037f;  // centipawns to win-probability logit
+constexpr double PI = 3.14159265358979323846;
 
 struct Sample {
     uint16_t f[2][32];
@@ -47,7 +48,7 @@ Sample encode(const Board& board) {
     return s;
 }
 
-void selfplay(unsigned seed, int seconds) {
+void selfplay(unsigned seed, int seconds, int movetime_ms) {
     std::mt19937 rng(seed);
     Searcher searcher(8);
     const auto start = std::chrono::steady_clock::now();
@@ -60,7 +61,7 @@ void selfplay(unsigned seed, int seconds) {
         double white = 0.5;
         int streak = 0;
         searcher.clear_tt();
-        for (int ply = 0; ply < 300; ++ply) {
+        for (int ply = 0; ply < 260; ++ply) {
             MoveList legal;
             board.generate_legal_moves(legal, false);
             if (legal.count == 0) {
@@ -74,7 +75,7 @@ void selfplay(unsigned seed, int seconds) {
             } else {
                 SearchLimits lim;
                 lim.depth = 5;
-                lim.movetime_ms = 100;
+                lim.movetime_ms = movetime_ms;
                 const SearchInfo info = searcher.search(board, lim);
                 move = info.best_move;
                 const bool capture = board.piece_on(move.to()) != NO_PIECE || move.type() != NORMAL;
@@ -84,8 +85,8 @@ void selfplay(unsigned seed, int seconds) {
                     scores.push_back(static_cast<float>(info.score));
                 }
                 const int w = board.side_to_move() == WHITE ? info.score : -info.score;
-                streak = w > 1200 ? std::max(streak, 0) + 1 : w < -1200 ? std::min(streak, 0) - 1 : 0;
-                if (std::abs(streak) >= 6) {
+                streak = w > 1100 ? std::max(streak, 0) + 1 : w < -1100 ? std::min(streak, 0) - 1 : 0;
+                if (std::abs(streak) >= 5) {
                     white = streak > 0 ? 1.0 : 0.0;
                     break;
                 }
@@ -126,48 +127,21 @@ double loss(const NNUEWeights& net, const std::vector<Sample>& set) {
     return sum / std::max<size_t>(1, set.size());
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
-    int seconds = 600, epochs = 40;
-    unsigned seed = 1;
-    std::string out = "weights/tortoise.nnue";
-    for (int i = 1; i + 1 < argc; i += 2) {
-        const std::string a = argv[i];
-        if (a == "--seconds") seconds = std::stoi(argv[i + 1]);
-        else if (a == "--epochs") epochs = std::stoi(argv[i + 1]);
-        else if (a == "--seed") seed = static_cast<unsigned>(std::stoul(argv[i + 1]));
-        else if (a == "--out") out = argv[i + 1];
-    }
-
-    // Self-play uses the handcrafted score; silence the searcher's info lines.
-    NNUE::init_heuristic_weights();
-    std::cout.setstate(std::ios::badbit);
-    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    std::vector<std::thread> workers;
-    for (unsigned t = 0; t < cores; ++t) workers.emplace_back(selfplay, seed * 1000 + t, seconds);
-    for (auto& w : workers) w.join();
-    std::printf("games %d, training positions %zu, held-out positions %zu\n", games_done, train_set.size(), held_set.size());
-
-    NNUEWeights& net = NNUE::mutable_weights();
-    static NNUEWeights best_net, grad;
-    best_net = net;  // all zero: the handcrafted score
-    const double start = loss(net, held_set);
-    double best = start;
-
+double train_net(NNUEWeights& net, NNUEWeights& best_net, int epochs, unsigned seed, double baseline_loss) {
+    static NNUEWeights grad;
     constexpr int N = sizeof(NNUEWeights) / sizeof(float);
     float* P = reinterpret_cast<float*>(&net);
     float* G = reinterpret_cast<float*>(&grad);
     std::mt19937 rng(seed);
-    std::uniform_real_distribution<float> init(-0.05f, 0.05f);
-    for (auto& row : net.ft)
-        for (float& v : row) v = init(rng);
-    for (float& v : net.bias) v = 0.25f;
     std::vector<float> m(N, 0.0f), m2(N, 0.0f);
-    const size_t batch = 1024;
+    const size_t batch = 512;
     long step = 0;
+    double best = baseline_loss;
+    int stale = 0;
+
     for (int ep = 1; ep <= epochs && train_set.size() >= batch && !held_set.empty(); ++ep) {
         std::shuffle(train_set.begin(), train_set.end(), rng);
+        const float lr = static_cast<float>(0.0001 + 0.5 * (0.0018 - 0.0001) * (1.0 + std::cos(PI * (ep - 1) / std::max(1, epochs))));
         for (size_t at = 0; at + batch <= train_set.size(); at += batch) {
             std::memset(&grad, 0, sizeof(grad));
             for (size_t n = at; n < at + batch; ++n) {
@@ -197,23 +171,93 @@ int main(int argc, char** argv) {
             for (int k = 0; k < N; ++k) {
                 m[k] = 0.9f * m[k] + 0.1f * G[k];
                 m2[k] = 0.999f * m2[k] + 0.001f * G[k] * G[k];
-                P[k] -= 0.001f * ((m[k] / b1) / (std::sqrt(m2[k] / b2) + 1e-8f) + 0.3f * P[k]);
+                P[k] -= lr * ((m[k] / b1) / (std::sqrt(m2[k] / b2) + 1e-8f) + 0.05f * P[k]);
             }
         }
         const double h = loss(net, held_set);
-        std::printf("epoch %d held-out %.5f\n", ep, h);
+        std::printf("epoch %d lr %.5f held-out %.5f\n", ep, lr, h);
         std::fflush(stdout);
         if (h < best) {
             best = h;
             best_net = net;
+            stale = 0;
+        } else if (++stale >= 6) {
+            std::printf("early stop at epoch %d\n", ep);
+            break;
         }
     }
+    return best;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    int seconds = 600, epochs = 40;
+    unsigned seed = 1;
+    std::string out = "weights/tortoise.nnue";
+    for (int i = 1; i + 1 < argc; i += 2) {
+        const std::string a = argv[i];
+        if (a == "--seconds") seconds = std::stoi(argv[i + 1]);
+        else if (a == "--epochs") epochs = std::stoi(argv[i + 1]);
+        else if (a == "--seed") seed = static_cast<unsigned>(std::stoul(argv[i + 1]));
+        else if (a == "--out") out = argv[i + 1];
+    }
+
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    const int gen1_sec = std::max(1, seconds / 2);
+    const int gen2_sec = std::max(1, seconds - gen1_sec);
+
+    std::cout.setstate(std::ios::badbit);
+    NNUE::init_heuristic_weights();
+
+    {
+        std::vector<std::thread> workers;
+        for (unsigned t = 0; t < cores; ++t) workers.emplace_back(selfplay, seed * 1000 + t, gen1_sec, 40);
+        for (auto& w : workers) w.join();
+    }
+    std::printf("gen1 games %d, training positions %zu, held-out positions %zu\n", games_done, train_set.size(), held_set.size());
+    std::fflush(stdout);
+
+    NNUEWeights& net = NNUE::mutable_weights();
+    static NNUEWeights best_net;
+    best_net = net;
+    const double start = loss(net, held_set);
+
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> init(-0.04f, 0.04f);
+    for (auto& row : net.ft)
+        for (float& v : row) v = init(rng);
+    for (float& v : net.bias) v = 0.25f;
+
+    double best = train_net(net, best_net, epochs, seed + 1, start);
     net = best_net;
+
+    if (gen2_sec >= 5) {
+        std::vector<std::thread> workers;
+        for (unsigned t = 0; t < cores; ++t) workers.emplace_back(selfplay, seed * 2000 + t, gen2_sec, 50);
+        for (auto& w : workers) w.join();
+        std::printf("gen2 games %d, training positions %zu, held-out positions %zu\n", games_done, train_set.size(), held_set.size());
+        std::fflush(stdout);
+        static NNUEWeights zero_net{};
+        const double full_start = loss(zero_net, held_set);
+        const double full_best_before = loss(best_net, held_set);
+        double gen2_best = train_net(net, best_net, epochs, seed + 2, std::min(full_start, full_best_before));
+        best = std::min(gen2_best, full_best_before);
+        net = best_net;
+        if (!NNUE::save_weights(out)) {
+            std::printf("could not write %s\n", out.c_str());
+            return 1;
+        }
+        std::printf("RESULT games %d positions %zu start %.5f best %.5f %s\n", games_done, train_set.size(), full_start, best,
+                    best < full_start ? "network improved on unseen games" : "NO GAIN: saved an all-zero network");
+        return train_set.size() >= 512 ? 0 : 1;
+    }
+
     if (!NNUE::save_weights(out)) {
         std::printf("could not write %s\n", out.c_str());
         return 1;
     }
     std::printf("RESULT games %d positions %zu start %.5f best %.5f %s\n", games_done, train_set.size(), start, best,
                 best < start ? "network improved on unseen games" : "NO GAIN: saved an all-zero network");
-    return train_set.size() >= batch ? 0 : 1;
+    return train_set.size() >= 512 ? 0 : 1;
 }

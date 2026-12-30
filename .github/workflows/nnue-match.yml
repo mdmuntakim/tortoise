@@ -26,9 +26,18 @@ jobs:
 
       - name: Configure and build Tortoise binaries
         run: |
+          set -e
           mkdir -p build weights
-          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j$(nproc)
+          if command -v cmake >/dev/null 2>&1; then
+            cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+            cmake --build build -j$(nproc)
+          else
+            echo "cmake not found; building directly with g++ -O3"
+            CORE_SRC="src/board.cpp src/nnue.cpp src/search.cpp"
+            g++ -std=c++17 -O3 -Wall -Wextra -Isrc src/main.cpp $CORE_SRC -o build/tortoise
+            g++ -std=c++17 -O3 -Wall -Wextra -Isrc src/train.cpp $CORE_SRC -o build/tortoise-train
+            g++ -std=c++17 -O3 -Wall -Wextra -Isrc src/match.cpp $CORE_SRC -o build/tortoise-match
+          fi
 
       - name: Self-play NNUE training
         run: |

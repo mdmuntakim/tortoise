@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       games:
-        description: 'Number of fair match games vs Stockfish 19'
-        required: false
-        default: '10'
+        description: 'Games per match'
+        default: '20'
       movetime_ms:
         description: 'Identical movetime per move (ms)'
-        required: false
         default: '100'
+      train_minutes:
+        description: 'Self-play minutes'
+        default: '30'
   schedule:
     - cron: '0 3 * * 0'
 
@@ -20,46 +21,67 @@ permissions:
 jobs:
   build-and-train:
     runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      GAMES: ${{ inputs.games || '20' }}
+      MOVETIME: ${{ inputs.movetime_ms || '100' }}
+      MINUTES: ${{ inputs.train_minutes || '30' }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Configure and build Tortoise binaries
+      - name: Build
         run: |
-          set -e
-          mkdir -p build weights
-          if command -v cmake >/dev/null 2>&1; then
-            cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
-            cmake --build build -j$(nproc)
-          else
-            echo "cmake not found; building directly with g++ -O3"
-            CORE_SRC="src/board.cpp src/nnue.cpp src/search.cpp"
-            g++ -std=c++17 -O3 -Wall -Wextra -Isrc src/main.cpp $CORE_SRC -o build/tortoise
-            g++ -std=c++17 -O3 -Wall -Wextra -Isrc src/train.cpp $CORE_SRC -o build/tortoise-train
-            g++ -std=c++17 -O3 -Wall -Wextra -Isrc src/match.cpp $CORE_SRC -o build/tortoise-match
+          set -o pipefail
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+          if ! cmake --build build -j"$(nproc)" 2>&1 | tee build.log; then
+            grep -m 15 -E 'error' build.log | while read -r line; do echo "::error::$line"; done
+            exit 1
           fi
 
-      - name: Self-play NNUE training
+      - name: Self-play and train
         run: |
-          ./build/tortoise-train --iters 3 --games 8 --movetime 5 --out weights/tortoise.nnue
+          set -o pipefail
+          mkdir -p weights
+          ./build/tortoise-train --seconds $(( MINUTES * 60 )) --epochs 40 --seed ${{ github.run_number }} --out weights/tortoise.nnue | tee train.log
+          echo "::notice::$(grep RESULT train.log)"
 
-      - name: Run fair UCI match harness (if Stockfish 19 is available)
+      - name: Install referee
+        run: pip install chess
+
+      - name: Trained network against the handcrafted score
         run: |
-          if command -v stockfish >/dev/null 2>&1; then
-            ./build/tortoise-match --stockfish "$(command -v stockfish)" --weights weights/tortoise.nnue --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}"
-          else
-            echo "Stockfish 19 binary not preinstalled on runner; running sanity harness."
-            ./build/tortoise-match --weights weights/tortoise.nnue --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}"
-          fi
+          set -o pipefail
+          python3 tools/match.py --a ./build/tortoise --a-option EvalFile=weights/tortoise.nnue --b ./build/tortoise --b-option EvalFile=none --games "$GAMES" --movetime "$MOVETIME" --pgn selfmatch.pgn | tee selfmatch.log
+          echo "::notice::Network vs handcrafted: $(tail -1 selfmatch.log)"
 
-      - name: Commit updated NNUE weights if changed
+      - name: Against Stockfish 19 (testing only, never used for training)
+        run: |
+          set -o pipefail
+          curl -sSLf -o sf.tar.gz https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz
+          echo '9defc0d4e55d49c65a6d042f3e571a39fcea499ade6dbe741b53b8c65e03611f  sf.tar.gz' | sha256sum -c -
+          mkdir sfx && tar xzf sf.tar.gz -C sfx
+          SF=$(find sfx -type f -name 'stockfish*' -perm -u+x | head -1)
+          python3 tools/match.py --a ./build/tortoise --a-option EvalFile=weights/tortoise.nnue --b "$SF" --games "$GAMES" --movetime "$MOVETIME" --pgn stockfish.pgn | tee stockfish.log
+          echo "::notice::Tortoise vs Stockfish 19: $(tail -1 stockfish.log)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results
+          path: |
+            weights/tortoise.nnue
+            *.log
+            *.pgn
+
+      - name: Commit the model
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add weights/tortoise.nnue
+          git add -f weights/tortoise.nnue
           if git diff --cached --quiet; then
-            echo "No weight changes."
+            echo "No change."
           else
-            git commit -m "chore: update Tortoise NNUE weights from self-play [skip ci]"
+            git commit -m "Update self-play network [skip ci]"
+            git pull --rebase
             git push
           fi

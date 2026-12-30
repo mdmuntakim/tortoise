@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <utility>
 #include <vector>
 
 namespace tortoise {
@@ -40,13 +42,20 @@ struct TTEntry {
 class Searcher {
 public:
     explicit Searcher(size_t hash_mb = 64);
+    // std::atomic is not assignable, so Hash resizing needs this.
+    Searcher& operator=(Searcher&& other) noexcept {
+        tt_ = std::move(other.tt_);
+        std::memset(killers_, 0, sizeof(killers_));
+        std::memset(history_, 0, sizeof(history_));
+        return *this;
+    }
     void clear_tt();
     void stop() { stop_.store(true, std::memory_order_relaxed); }
     SearchInfo search(Board& board, const SearchLimits& limits);
 
 private:
     std::vector<TTEntry> tt_;
-    std::atomic<bool> stop_{false};
+    mutable std::atomic<bool> stop_{false};
     uint64_t nodes_ = 0;
     int64_t start_ms_ = 0;
     int64_t hard_limit_ms_ = 0;

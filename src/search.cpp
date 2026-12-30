@@ -2,6 +2,7 @@
 #include "nnue.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 
@@ -31,17 +32,16 @@ int64_t Searcher::now_ms() const {
 
 bool Searcher::time_up() const {
     if (stop_.load(std::memory_order_relaxed)) return true;
-    if (hard_limit_ms_ > 0 && (nodes_ & 2047) == 0) {
-        if (now_ms() - start_ms_ >= hard_limit_ms_) return true;
+    if (hard_limit_ms_ > 0 && (nodes_ & 1023) == 0 && now_ms() - start_ms_ >= hard_limit_ms_) {
+        stop_.store(true, std::memory_order_relaxed);  // unwind the whole tree
+        return true;
     }
     return false;
 }
 
 int Searcher::score_move(const Board& board, Move m, Move tt_move, int ply) const {
     if (m == tt_move) return 10000000;
-    if (m.type() == PROMOTION) {
-        return 5000000 + MVV_LVA[m.promotion_type()];
-    }
+    if (m.type() == PROMOTION) return 5000000 + MVV_LVA[m.promotion_type()];
     Piece cap = board.piece_on(m.to());
     if (cap != NO_PIECE || m.type() == EN_PASSANT) {
         PieceType victim = (m.type() == EN_PASSANT) ? PAWN : type_of(cap);
@@ -59,10 +59,10 @@ Value Searcher::quiescence(Board& board, Value alpha, Value beta, int ply) {
     nodes_++;
     if (time_up()) return 0;
     if (board.is_draw()) return VALUE_DRAW;
+    if (ply >= MAX_PLY - 1) return NNUE::evaluate(board);
 
     bool in_check = board.in_check();
     Value stand_pat = VALUE_NONE;
-
     if (!in_check) {
         stand_pat = NNUE::evaluate(board);
         if (stand_pat >= beta) return stand_pat;
@@ -72,12 +72,12 @@ Value Searcher::quiescence(Board& board, Value alpha, Value beta, int ply) {
     MoveList list;
     board.generate_legal_moves(list, !in_check);
     if (list.count == 0) {
-        return in_check ? (-VALUE_MATE + ply) : VALUE_DRAW;
+        if (in_check) return -VALUE_MATE + ply;
+        return alpha;  // no captures left: the standing score holds
     }
 
     std::array<int, MAX_MOVES> scores{};
-    for (int i = 0; i < list.count; ++i)
-        scores[i] = score_move(board, list.moves[i], MOVE_NONE, ply);
+    for (int i = 0; i < list.count; ++i) scores[i] = score_move(board, list.moves[i], MOVE_NONE, ply);
 
     for (int i = 0; i < list.count; ++i) {
         int best = i;
@@ -89,8 +89,7 @@ Value Searcher::quiescence(Board& board, Value alpha, Value beta, int ply) {
         Move m = list.moves[i];
         if (!in_check && stand_pat + 900 < alpha && m.type() != PROMOTION) {
             Piece cap = board.piece_on(m.to());
-            if (cap != NO_PIECE && stand_pat + MVV_LVA[type_of(cap)] + 150 <= alpha)
-                continue;
+            if (cap != NO_PIECE && stand_pat + MVV_LVA[type_of(cap)] + 150 <= alpha) continue;
         }
 
         StateInfo st;
@@ -115,7 +114,7 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
     bool pv_node = (beta - alpha) > 1;
     bool in_check = board.in_check();
 
-    if (in_check) depth = std::max(1, depth + 1);
+    if (in_check && ply < MAX_PLY / 2) depth = std::max(1, depth + 1);
     if (depth <= 0) return quiescence(board, alpha, beta, ply);
 
     TTEntry& tte = tt_[board.key() % tt_.size()];
@@ -136,33 +135,30 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
         if (static_eval - margin >= beta) return static_eval;
     }
 
-    if (allow_null && !pv_node && !in_check && depth >= 3 && ply > 0 && static_eval >= beta) {
+    // No null move in pawn endings, where passing can be better than any move.
+    bool has_pieces = board.pieces(board.side_to_move()) != (board.pieces(board.side_to_move(), PAWN) | board.pieces(board.side_to_move(), KING));
+    if (allow_null && has_pieces && !pv_node && !in_check && depth >= 3 && ply > 0 && static_eval >= beta) {
         StateInfo nst;
         board.do_null_move(nst);
         int r = 2 + depth / 3;
         Value null_score = -alpha_beta(board, -beta, -beta + 1, depth - 1 - r, ply + 1, false);
         board.undo_null_move();
         if (stop_.load(std::memory_order_relaxed)) return 0;
-        if (null_score >= beta) {
-            return (null_score >= VALUE_MATE_IN_MAX_PLY) ? beta : null_score;
-        }
+        if (null_score >= beta) return (null_score >= VALUE_MATE_IN_MAX_PLY) ? beta : null_score;
     }
 
     MoveList list;
     board.generate_legal_moves(list, false);
-    if (list.count == 0) {
-        return in_check ? (-VALUE_MATE + ply) : VALUE_DRAW;
-    }
+    if (list.count == 0) return in_check ? (-VALUE_MATE + ply) : VALUE_DRAW;
 
     std::array<int, MAX_MOVES> scores{};
-    for (int i = 0; i < list.count; ++i)
-        scores[i] = score_move(board, list.moves[i], tt_move, ply);
+    for (int i = 0; i < list.count; ++i) scores[i] = score_move(board, list.moves[i], tt_move, ply);
 
     Value best_score = -VALUE_INFINITE;
     Move best_move = list.moves[0];
     uint8_t bound = 2;
+    int searched = 0;
 
-    int legal_searched = 0;
     for (int i = 0; i < list.count; ++i) {
         int best_idx = i;
         for (int j = i + 1; j < list.count; ++j)
@@ -179,12 +175,12 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
         bool gives_chk = board.in_check();
 
         Value score = 0;
-        if (legal_searched == 0) {
+        if (searched == 0) {
             score = -alpha_beta(board, -beta, -alpha, depth - 1, ply + 1, true);
         } else {
             int reduction = 0;
-            if (depth >= 3 && legal_searched >= 4 && is_quiet && !in_check && !gives_chk) {
-                reduction = 1 + (legal_searched > 10 ? 1 : 0);
+            if (depth >= 3 && searched >= 4 && is_quiet && !in_check && !gives_chk) {
+                reduction = 1 + (searched > 10 ? 1 : 0);
             }
             score = -alpha_beta(board, -alpha - 1, -alpha, depth - 1 - reduction, ply + 1, true);
             if (score > alpha && reduction > 0) {
@@ -197,7 +193,7 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
         board.undo_move(m);
 
         if (stop_.load(std::memory_order_relaxed)) return 0;
-        legal_searched++;
+        searched++;
 
         if (score > best_score) {
             best_score = score;
@@ -239,7 +235,7 @@ SearchInfo Searcher::search(Board& board, const SearchLimits& limits) {
     int64_t my_inc = (board.side_to_move() == WHITE) ? limits.winc_ms : limits.binc_ms;
 
     if (limits.movetime_ms > 0) {
-        hard_limit_ms_ = limits.movetime_ms;
+        hard_limit_ms_ = std::max<int64_t>(1, limits.movetime_ms - 10);
     } else if (my_time > 0) {
         int64_t alloc = my_time / 25 + my_inc / 2;
         hard_limit_ms_ = std::max<int64_t>(10, std::min<int64_t>(alloc, my_time / 2));
@@ -268,19 +264,14 @@ SearchInfo Searcher::search(Board& board, const SearchLimits& limits) {
         if (stop_.load(std::memory_order_relaxed)) break;
 
         TTEntry& tte = tt_[board.key() % tt_.size()];
-        if (tte.key == board.key() && tte.best_move.is_ok()) {
-            info.best_move = tte.best_move;
-        }
+        if (tte.key == board.key() && tte.best_move.is_ok()) info.best_move = tte.best_move;
         info.score = score;
         info.depth = d;
         info.nodes = nodes_;
         info.time_ms = now_ms() - start_ms_;
 
-        std::cout << "info depth " << d
-                  << " score cp " << score
-                  << " nodes " << nodes_
-                  << " time " << info.time_ms
-                  << " pv " << move_to_uci(info.best_move) << std::endl;
+        std::cout << "info depth " << d << " score cp " << score << " nodes " << nodes_
+                  << " time " << info.time_ms << " pv " << move_to_uci(info.best_move) << std::endl;
 
         if (hard_limit_ms_ > 0 && info.time_ms >= (hard_limit_ms_ * 3) / 4) break;
     }

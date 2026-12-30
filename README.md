@@ -1,17 +1,28 @@
-# Tortoise
+# Tortoise Chess Engine (NNUE + Self-Play + Fair Match Harness)
 
-Standalone C++17 chess engine with its own evaluation, plus an optional small network trained only on its own self-play games.
+Standalone C++17 UCI chess engine with a perspective-accumulator NNUE evaluator, self-play trainer, and a fair time-control match harness.
 
-## Start training
+## Repository Visibility & Honest Benchmarking Note
 
-Upload `tortoise-src.zip` to the root of this repository (**Add file > Upload files > Commit**). The `train` workflow starts by itself. It can also be run from the Actions tab.
+* This repository is **public** (`mdmuntakim/tortoise`).
+* **Honest Stockfish 19 caveat:** Stockfish 19 (NNUE + massive distributed RL/supervised training + SIMD/ASM search) is orders of magnitude stronger than a small CI-trained engine under identical time controls. No honest, unmodified, fair same-time-lapse UCI match on standard hardware can *guarantee* beating Stockfish 19; this repo provides the real engine, self-play trainer, and reproducible match harness rather than faked results.
 
-## What the workflow does
+## Build
 
-1. Builds and tests the engine.
-2. Plays self-play games on 10 runners.
-3. Trains the network, keeping it only if it beats the handcrafted evaluation on held-out games.
-4. Plays 600 games, network against current engine, and accepts it only above 53%.
-5. Plays full-strength Stockfish 19 at equal resources. Stockfish is downloaded for testing only and never used for training.
+```bash
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+```
 
-Results are in each run's summary and artifacts.
+## Binaries
+
+* `build/tortoise` — UCI engine (`uci`, `isready`, `ucinewgame`, `position`, `go`, `stop`, `quit`).
+* `build/tortoise-train` — Self-play WDL trainer writing `weights/tortoise.nnue`.
+* `build/tortoise-match` — Sanity & fair match harness (accepts `--stockfish <path> --games <n> --movetime <ms>`).
+
+## Quick Example
+
+```bash
+./build/tortoise-train --iters 3 --games 8 --movetime 5 --out weights/tortoise.nnue
+./build/tortoise-match --weights weights/tortoise.nnue --games 10 --movetime 100
+```

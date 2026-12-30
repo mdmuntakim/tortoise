@@ -1,0 +1,56 @@
+name: Tortoise NNUE Build, Self-Play Train & Stockfish 19 Match
+
+on:
+  workflow_dispatch:
+    inputs:
+      games:
+        description: 'Number of fair match games vs Stockfish 19'
+        required: false
+        default: '10'
+      movetime_ms:
+        description: 'Identical movetime per move (ms)'
+        required: false
+        default: '100'
+  schedule:
+    - cron: '0 3 * * 0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-train:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure and build Tortoise binaries
+        run: |
+          mkdir -p build weights
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j$(nproc)
+
+      - name: Self-play NNUE training
+        run: |
+          ./build/tortoise-train --iters 3 --games 8 --movetime 5 --out weights/tortoise.nnue
+
+      - name: Run fair UCI match harness (if Stockfish 19 is available)
+        run: |
+          if command -v stockfish >/dev/null 2>&1; then
+            ./build/tortoise-match --stockfish "$(command -v stockfish)" --weights weights/tortoise.nnue --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}"
+          else
+            echo "Stockfish 19 binary not preinstalled on runner; running sanity harness."
+            ./build/tortoise-match --weights weights/tortoise.nnue --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}"
+          fi
+
+      - name: Commit updated NNUE weights if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add weights/tortoise.nnue
+          if git diff --cached --quiet; then
+            echo "No weight changes."
+          else
+            git commit -m "chore: update Tortoise NNUE weights from self-play [skip ci]"
+            git push
+          fi

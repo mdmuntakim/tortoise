@@ -1,0 +1,291 @@
+#include "search.hpp"
+#include "nnue.hpp"
+#include <algorithm>
+#include <iostream>
+
+namespace tortoise {
+
+namespace {
+constexpr int MVV_LVA[PIECE_TYPE_NB] = {0, 100, 320, 330, 500, 900, 20000};
+}
+
+Searcher::Searcher(size_t hash_mb) {
+    size_t bytes = hash_mb * 1024 * 1024;
+    size_t count = std::max<size_t>(1024, bytes / sizeof(TTEntry));
+    tt_.resize(count);
+    clear_tt();
+}
+
+void Searcher::clear_tt() {
+    std::fill(tt_.begin(), tt_.end(), TTEntry{});
+    std::memset(killers_, 0, sizeof(killers_));
+    std::memset(history_, 0, sizeof(history_));
+}
+
+int64_t Searcher::now_ms() const {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+bool Searcher::time_up() const {
+    if (stop_.load(std::memory_order_relaxed)) return true;
+    if (hard_limit_ms_ > 0 && (nodes_ & 2047) == 0) {
+        if (now_ms() - start_ms_ >= hard_limit_ms_) return true;
+    }
+    return false;
+}
+
+int Searcher::score_move(const Board& board, Move m, Move tt_move, int ply) const {
+    if (m == tt_move) return 10000000;
+    if (m.type() == PROMOTION) {
+        return 5000000 + MVV_LVA[m.promotion_type()];
+    }
+    Piece cap = board.piece_on(m.to());
+    if (cap != NO_PIECE || m.type() == EN_PASSANT) {
+        PieceType victim = (m.type() == EN_PASSANT) ? PAWN : type_of(cap);
+        PieceType attacker = type_of(board.piece_on(m.from()));
+        return 4000000 + MVV_LVA[victim] * 16 - MVV_LVA[attacker];
+    }
+    if (ply < MAX_PLY) {
+        if (m == killers_[ply][0]) return 3000000;
+        if (m == killers_[ply][1]) return 2900000;
+    }
+    return history_[board.side_to_move()][m.from()][m.to()];
+}
+
+Value Searcher::quiescence(Board& board, Value alpha, Value beta, int ply) {
+    nodes_++;
+    if (time_up()) return 0;
+    if (board.is_draw()) return VALUE_DRAW;
+
+    bool in_check = board.in_check();
+    Value stand_pat = VALUE_NONE;
+
+    if (!in_check) {
+        stand_pat = NNUE::evaluate(board);
+        if (stand_pat >= beta) return stand_pat;
+        if (stand_pat > alpha) alpha = stand_pat;
+    }
+
+    MoveList list;
+    board.generate_legal_moves(list, !in_check);
+    if (list.count == 0) {
+        return in_check ? (-VALUE_MATE + ply) : VALUE_DRAW;
+    }
+
+    std::array<int, MAX_MOVES> scores{};
+    for (int i = 0; i < list.count; ++i)
+        scores[i] = score_move(board, list.moves[i], MOVE_NONE, ply);
+
+    for (int i = 0; i < list.count; ++i) {
+        int best = i;
+        for (int j = i + 1; j < list.count; ++j)
+            if (scores[j] > scores[best]) best = j;
+        std::swap(list.moves[i], list.moves[best]);
+        std::swap(scores[i], scores[best]);
+
+        Move m = list.moves[i];
+        if (!in_check && stand_pat + 900 < alpha && m.type() != PROMOTION) {
+            Piece cap = board.piece_on(m.to());
+            if (cap != NO_PIECE && stand_pat + MVV_LVA[type_of(cap)] + 150 <= alpha)
+                continue;
+        }
+
+        StateInfo st;
+        board.do_move(m, st);
+        Value score = -quiescence(board, -beta, -alpha, ply + 1);
+        board.undo_move(m);
+
+        if (stop_.load(std::memory_order_relaxed)) return 0;
+        if (score >= beta) return score;
+        if (score > alpha) alpha = score;
+    }
+    return alpha;
+}
+
+Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int ply, bool allow_null) {
+    nodes_++;
+    if (time_up()) return 0;
+
+    if (ply > 0 && board.is_draw()) return VALUE_DRAW;
+    if (ply >= MAX_PLY - 1) return NNUE::evaluate(board);
+
+    bool pv_node = (beta - alpha) > 1;
+    bool in_check = board.in_check();
+
+    if (in_check) depth = std::max(1, depth + 1);
+    if (depth <= 0) return quiescence(board, alpha, beta, ply);
+
+    // TT probe
+    TTEntry& tte = tt_[board.key() % tt_.size()];
+    Move tt_move = MOVE_NONE;
+    if (tte.key == board.key()) {
+        tt_move = tte.best_move;
+        if (!pv_node && tte.depth >= depth) {
+            if (tte.bound == 1) return tte.score;
+            if (tte.bound == 3 && tte.score >= beta) return tte.score;
+            if (tte.bound == 2 && tte.score <= alpha) return tte.score;
+        }
+    }
+
+    Value static_eval = in_check ? -VALUE_INFINITE : NNUE::evaluate(board);
+
+    // Reverse futility pruning
+    if (!pv_node && !in_check && depth <= 3 && std::abs(beta) < VALUE_MATE_IN_MAX_PLY) {
+        Value margin = 120 * depth;
+        if (static_eval - margin >= beta) return static_eval;
+    }
+
+    // Null move pruning
+    if (allow_null && !pv_node && !in_check && depth >= 3 && ply > 0 && static_eval >= beta) {
+        StateInfo nst;
+        board.do_null_move(nst);
+        int r = 2 + depth / 3;
+        Value null_score = -alpha_beta(board, -beta, -beta + 1, depth - 1 - r, ply + 1, false);
+        board.undo_null_move();
+        if (stop_.load(std::memory_order_relaxed)) return 0;
+        if (null_score >= beta) {
+            return (null_score >= VALUE_MATE_IN_MAX_PLY) ? beta : null_score;
+        }
+    }
+
+    MoveList list;
+    board.generate_legal_moves(list, false);
+    if (list.count == 0) {
+        return in_check ? (-VALUE_MATE + ply) : VALUE_DRAW;
+    }
+
+    std::array<int, MAX_MOVES> scores{};
+    for (int i = 0; i < list.count; ++i)
+        scores[i] = score_move(board, list.moves[i], tt_move, ply);
+
+    Value best_score = -VALUE_INFINITE;
+    Move best_move = list.moves[0];
+    uint8_t bound = 2; // alpha
+
+    int legal_searched = 0;
+    for (int i = 0; i < list.count; ++i) {
+        int best_idx = i;
+        for (int j = i + 1; j < list.count; ++j)
+            if (scores[j] > scores[best_idx]) best_idx = j;
+        std::swap(list.moves[i], list.moves[best_idx]);
+        std::swap(scores[i], scores[best_idx]);
+
+        Move m = list.moves[i];
+        bool is_capture = (board.piece_on(m.to()) != NO_PIECE) || (m.type() == EN_PASSANT);
+        bool is_quiet = !is_capture && (m.type() != PROMOTION);
+
+        StateInfo st;
+        board.do_move(m, st);
+        bool gives_chk = board.in_check();
+
+        Value score = 0;
+        if (legal_searched == 0) {
+            score = -alpha_beta(board, -beta, -alpha, depth - 1, ply + 1, true);
+        } else {
+            int reduction = 0;
+            if (depth >= 3 && legal_searched >= 4 && is_quiet && !in_check && !gives_chk) {
+                reduction = 1 + (legal_searched > 10 ? 1 : 0);
+            }
+            score = -alpha_beta(board, -alpha - 1, -alpha, depth - 1 - reduction, ply + 1, true);
+            if (score > alpha && reduction > 0) {
+                score = -alpha_beta(board, -alpha - 1, -alpha, depth - 1, ply + 1, true);
+            }
+            if (score > alpha && score < beta) {
+                score = -alpha_beta(board, -beta, -alpha, depth - 1, ply + 1, true);
+            }
+        }
+        board.undo_move(m);
+
+        if (stop_.load(std::memory_order_relaxed)) return 0;
+        legal_searched++;
+
+        if (score > best_score) {
+            best_score = score;
+            best_move = m;
+            if (score > alpha) {
+                alpha = score;
+                bound = 1; // exact
+                if (score >= beta) {
+                    bound = 3; // beta
+                    if (is_quiet && ply < MAX_PLY) {
+                        if (killers_[ply][0] != m) {
+                            killers_[ply][1] = killers_[ply][0];
+                            killers_[ply][0] = m;
+                        }
+                        history_[board.side_to_move()][m.from()][m.to()] += depth * depth;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    tte.key = board.key();
+    tte.best_move = best_move;
+    tte.score = static_cast<int16_t>(std::clamp<Value>(best_score, -32000, 32000));
+    tte.eval = static_cast<int16_t>(std::clamp<Value>(static_eval, -32000, 32000));
+    tte.depth = static_cast<uint8_t>(std::clamp(depth, 0, 255));
+    tte.bound = bound;
+
+    return best_score;
+}
+
+SearchInfo Searcher::search(Board& board, const SearchLimits& limits) {
+    stop_.store(false, std::memory_order_relaxed);
+    nodes_ = 0;
+    start_ms_ = now_ms();
+
+    int64_t my_time = (board.side_to_move() == WHITE) ? limits.wtime_ms : limits.btime_ms;
+    int64_t my_inc = (board.side_to_move() == WHITE) ? limits.winc_ms : limits.binc_ms;
+
+    if (limits.movetime_ms > 0) {
+        hard_limit_ms_ = limits.movetime_ms;
+    } else if (my_time > 0) {
+        int64_t alloc = my_time / 25 + my_inc / 2;
+        hard_limit_ms_ = std::max<int64_t>(10, std::min<int64_t>(alloc, my_time / 2));
+    } else {
+        hard_limit_ms_ = 0;
+    }
+
+    MoveList root_moves;
+    board.generate_legal_moves(root_moves, false);
+    SearchInfo info;
+    if (root_moves.count == 0) return info;
+    info.best_move = root_moves.moves[0];
+
+    int max_d = limits.infinite ? MAX_PLY - 2 : std::min(limits.depth, MAX_PLY - 2);
+    for (int d = 1; d <= max_d; ++d) {
+        Value alpha = -VALUE_INFINITE;
+        Value beta = VALUE_INFINITE;
+        if (d >= 4) {
+            alpha = info.score - 45;
+            beta = info.score + 45;
+        }
+        Value score = alpha_beta(board, alpha, beta, d, 0, true);
+        if (!stop_.load(std::memory_order_relaxed) && (score <= alpha || score >= beta)) {
+            score = alpha_beta(board, -VALUE_INFINITE, VALUE_INFINITE, d, 0, true);
+        }
+        if (stop_.load(std::memory_order_relaxed)) break;
+
+        TTEntry& tte = tt_[board.key() % tt_.size()];
+        if (tte.key == board.key() && tte.best_move.is_ok()) {
+            info.best_move = tte.best_move;
+        }
+        info.score = score;
+        info.depth = d;
+        info.nodes = nodes_;
+        info.time_ms = now_ms() - start_ms_;
+
+        std::cout << "info depth " << d
+                  << " score cp " << score
+                  << " nodes " << nodes_
+                  << " time " << info.time_ms
+                  << " pv " << move_to_uci(info.best_move) << std::endl;
+
+        if (hard_limit_ms_ > 0 && info.time_ms >= (hard_limit_ms_ * 3) / 4) break;
+    }
+    return info;
+}
+
+} // namespace tortoise

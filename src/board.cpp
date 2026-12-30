@@ -1,7 +1,8 @@
 #include "board.hpp"
-#include <sstream>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <sstream>
 
 namespace tortoise {
 
@@ -48,23 +49,6 @@ const int KNIGHT_DELTAS[8] = {-17, -15, -10, -6, 6, 10, 15, 17};
 const int KING_DELTAS[8] = {-9, -8, -7, -1, 1, 7, 8, 9};
 const int BISHOP_DIRS[4] = {-9, -7, 7, 9};
 const int ROOK_DIRS[4] = {-8, -1, 1, 8};
-
-bool on_board_delta(int sq, int delta) {
-    int nf = file_of(static_cast<Square>(sq)) + (delta % 8);
-    if (delta == -17 || delta == 15) nf = file_of(static_cast<Square>(sq)) - 1;
-    if (delta == -15 || delta == 17) nf = file_of(static_cast<Square>(sq)) + 1;
-    if (delta == -10 || delta == 6)  nf = file_of(static_cast<Square>(sq)) - 2;
-    if (delta == -6  || delta == 10) nf = file_of(static_cast<Square>(sq)) + 2;
-    int to = sq + delta;
-    if (to < 0 || to >= 64) return false;
-    int f0 = file_of(static_cast<Square>(sq));
-    int f1 = file_of(static_cast<Square>(to));
-    int r0 = rank_of(static_cast<Square>(sq));
-    int r1 = rank_of(static_cast<Square>(to));
-    int df = std::abs(f1 - f0);
-    int dr = std::abs(r1 - r0);
-    return (df <= 2 && dr <= 2 && (df + dr) > 0);
-}
 
 } // namespace
 
@@ -208,7 +192,6 @@ bool Board::is_square_attacked(Square s, Color by_color) const {
     int sq = static_cast<int>(s);
     int f = file_of(s), r = rank_of(s);
 
-    // Pawns
     if (by_color == WHITE) {
         if (r > 0 && f > 0 && board_[make_square(f - 1, r - 1)] == W_PAWN) return true;
         if (r > 0 && f < 7 && board_[make_square(f + 1, r - 1)] == W_PAWN) return true;
@@ -217,7 +200,6 @@ bool Board::is_square_attacked(Square s, Color by_color) const {
         if (r < 7 && f < 7 && board_[make_square(f + 1, r + 1)] == B_PAWN) return true;
     }
 
-    // Knights
     Piece target_knight = make_piece(by_color, KNIGHT);
     for (int d : KNIGHT_DELTAS) {
         int to = sq + d;
@@ -229,7 +211,6 @@ bool Board::is_square_attacked(Square s, Color by_color) const {
         }
     }
 
-    // King
     Piece target_king = make_piece(by_color, KING);
     for (int d : KING_DELTAS) {
         int to = sq + d;
@@ -240,7 +221,6 @@ bool Board::is_square_attacked(Square s, Color by_color) const {
         }
     }
 
-    Bitboard occ = occupied();
     Piece target_bq = make_piece(by_color, BISHOP);
     Piece target_qq = make_piece(by_color, QUEEN);
     for (int d : BISHOP_DIRS) {
@@ -280,7 +260,6 @@ bool Board::is_square_attacked(Square s, Color by_color) const {
             }
         }
     }
-    (void)occ;
     return false;
 }
 
@@ -288,9 +267,7 @@ void Board::generate_pseudo_legal_moves(MoveList& list, bool captures_only) cons
     list.count = 0;
     Color us = side_;
     Color them = ~us;
-    Bitboard occ = occupied();
 
-    // Pawns
     Bitboard pawns = pieces(us, PAWN);
     while (pawns) {
         Square from = static_cast<Square>(pop_lsb(pawns));
@@ -338,7 +315,6 @@ void Board::generate_pseudo_legal_moves(MoveList& list, bool captures_only) cons
         }
     }
 
-    // Knights
     Bitboard knights = pieces(us, KNIGHT);
     while (knights) {
         Square from = static_cast<Square>(pop_lsb(knights));
@@ -358,7 +334,6 @@ void Board::generate_pseudo_legal_moves(MoveList& list, bool captures_only) cons
         }
     }
 
-    // Sliders: Bishops, Rooks, Queens
     auto gen_sliders = [&](Bitboard bb, const int* dirs, int ndirs, bool diag) {
         while (bb) {
             Square from = static_cast<Square>(pop_lsb(bb));
@@ -395,7 +370,6 @@ void Board::generate_pseudo_legal_moves(MoveList& list, bool captures_only) cons
     gen_sliders(pieces(us, QUEEN), BISHOP_DIRS, 4, true);
     gen_sliders(pieces(us, QUEEN), ROOK_DIRS, 4, false);
 
-    // King
     Square ksq = king_square(us);
     if (ksq != SQ_NONE) {
         int f = file_of(ksq), r = rank_of(ksq);
@@ -412,7 +386,6 @@ void Board::generate_pseudo_legal_moves(MoveList& list, bool captures_only) cons
             }
         }
 
-        // Castling
         if (!captures_only && !is_square_attacked(ksq, them)) {
             int cr = st_->castling_rights;
             if (us == WHITE) {
@@ -436,7 +409,6 @@ void Board::generate_pseudo_legal_moves(MoveList& list, bool captures_only) cons
             }
         }
     }
-    (void)occ;
 }
 
 bool Board::is_legal(Move m) const {
@@ -516,7 +488,6 @@ void Board::do_move(Move m, StateInfo& new_st) {
         }
     }
 
-    // Update castling rights
     if (from == SQ_E1 || to == SQ_E1) st_->castling_rights &= ~3;
     if (from == SQ_E8 || to == SQ_E8) st_->castling_rights &= ~12;
     if (from == SQ_A1 || to == SQ_A1) st_->castling_rights &= ~2;

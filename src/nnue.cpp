@@ -1,8 +1,8 @@
 #include "nnue.hpp"
-#include <fstream>
 #include <algorithm>
-#include <cstring>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 
 namespace tortoise {
 
@@ -57,7 +57,6 @@ void NNUE::init_heuristic_weights() {
     for (size_t i = 0; i < weights_.feature_weights.size(); ++i)
         weights_.feature_weights[i] = rng();
 
-    // Seed first hidden slots with material & PST priors
     for (int pers = 0; pers < 2; ++pers) {
         Color c = static_cast<Color>(pers);
         for (int s = 0; s < SQUARE_NB; ++s) {
@@ -186,7 +185,6 @@ Value NNUE::evaluate(const Board& board) {
     Accumulator acc;
     compute_accumulator(board, acc);
 
-    // Clipped ReLU (0..127)
     std::array<int32_t, NNUE_HIDDEN_SIZE * 2> activated{};
     for (int i = 0; i < NNUE_HIDDEN_SIZE; ++i) {
         activated[i] = std::clamp<int32_t>(acc.stm[i], 0, 127);
@@ -207,9 +205,7 @@ Value NNUE::evaluate(const Board& board) {
         out += static_cast<int64_t>(l2[j]) * weights_.output_weights[j];
     }
 
-    // Blend gently with classical eval for stability when un-converged
-    Value nnue_val = static_cast<Value>(out >> 6);
-    return nnue_val;
+    return static_cast<Value>(out >> 6);
 }
 
 } // namespace tortoise

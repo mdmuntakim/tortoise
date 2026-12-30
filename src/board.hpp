@@ -2,8 +2,9 @@
 #define TORTOISE_BOARD_HPP
 
 #include "types.hpp"
-#include <vector>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace tortoise {
 

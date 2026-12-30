@@ -1,19 +1,19 @@
 #include "board.hpp"
 #include "nnue.hpp"
 #include "search.hpp"
-#include <iostream>
-#include <fstream>
-#include <vector>
-#include <string>
-#include <cmath>
-#include <random>
 #include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
 
 using namespace tortoise;
 
 struct TrainSample {
     std::string fen;
-    double target_wdl; // 0.0 (loss) .. 0.5 (draw) .. 1.0 (win) from STM perspective
+    double target_wdl;
 };
 
 namespace {
@@ -81,7 +81,7 @@ void train_step(const std::vector<TrainSample>& samples, double lr, int epochs) 
             b.set_fen(sample.fen);
             Value raw = NNUE::evaluate(b);
             double pred = 1.0 / (1.0 + std::exp(-static_cast<double>(raw) / 400.0));
-            double err = pred - sample.target_wdl; // dLoss/dRaw * 400 * pred*(1-pred)
+            double err = pred - sample.target_wdl;
             total_loss += err * err;
 
             double grad = err * lr * 64.0;

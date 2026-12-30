@@ -1,0 +1,177 @@
+name: train
+
+on:
+  push:
+    paths: ['tortoise-src.zip']
+  workflow_dispatch:
+    inputs:
+      selfplay_minutes:
+        description: Self-play minutes per runner (10 runners)
+        default: '30'
+      sf_games:
+        description: Games against full-strength Stockfish 19 at 500 ms
+        default: '20'
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        run: |
+          test -f tortoise-src.zip || { echo '::error::Upload tortoise-src.zip to the repository root first'; exit 1; }
+          unzip -q tortoise-src.zip
+          cd tortoise
+          make -j"$(nproc)" tortoise test_tortoise
+          ./test_tortoise
+
+  selfplay:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate self-play positions
+        env:
+          MINUTES: ${{ inputs.selfplay_minutes || '30' }}
+        run: |
+          unzip -q tortoise-src.zip
+          cd tortoise
+          make -j"$(nproc)" tools/datagen
+          mkdir -p data
+          for i in $(seq 1 "$(nproc)"); do
+            tools/datagen data/shard_${{ matrix.shard }}_$i.txt $(( ${{ github.run_number }} * 10000 + ${{ matrix.shard }} * 100 + i )) 5000 $(( MINUTES * 60 )) &
+          done
+          wait
+          wc -l data/*.txt
+          gzip data/*.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: data-${{ matrix.shard }}
+          path: tortoise/data/*.gz
+
+  train:
+    needs: selfplay
+    if: ${{ !cancelled() && needs.selfplay.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      has_net: ${{ steps.fit.outputs.has_net }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: data-*
+          merge-multiple: true
+          path: data
+      - name: Train the network
+        id: fit
+        run: |
+          unzip -q tortoise-src.zip
+          gunzip data/*.gz
+          wc -l data/*.txt
+          cd tortoise
+          make -j"$(nproc)" tools/train_nnue
+          # The last file is held out: the net is saved only if it beats the handcrafted evaluation on it.
+          files=$(ls ../data/*.txt | sort)
+          tools/train_nnue tortoise.nnue 1 60 3600 0.3 $files | tee ../train.log
+          if [ -f tortoise.nnue ]; then echo has_net=true >> "$GITHUB_OUTPUT"; cp tortoise.nnue ..; else echo has_net=false >> "$GITHUB_OUTPUT"; fi
+          { echo '## Training'; echo '```'; grep -E 'positions|RESULT' ../train.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: network
+          path: |
+            tortoise.nnue
+            train.log
+
+  selfmatch:
+    needs: train
+    if: ${{ !cancelled() && needs.train.outputs.has_net == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: network
+          path: net
+      - name: New network against the current engine
+        run: |
+          unzip -q tortoise-src.zip
+          cd tortoise
+          make -j"$(nproc)" tortoise match
+          mkdir -p cand base
+          cp tortoise tortoise_weights.cfg cand/
+          cp tortoise tortoise_weights.cfg base/
+          cp ../net/tortoise.nnue cand/
+          tools/match --a "$PWD/cand/tortoise" --b "$PWD/base/tortoise" --games 100 --first $(( ${{ matrix.shard }} * 100 )) --ms 100 --adjudicate 1 --seed 9 --pgn selfmatch_${{ matrix.shard }}.pgn | tee selfmatch_${{ matrix.shard }}.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: selfmatch-${{ matrix.shard }}
+          path: tortoise/selfmatch_*
+
+  stockfish:
+    needs: [train, selfmatch]
+    if: ${{ !cancelled() && needs.train.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: network
+          merge-multiple: true
+          path: net
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: selfmatch-*
+          merge-multiple: true
+          path: self
+      - name: Score the new network
+        id: pick
+        run: |
+          python3 - <<'EOF'
+          import glob, os, re
+          w = d = l = 0
+          for f in glob.glob('self/*.log'):
+              hits = re.findall(r'A: \+(\d+) =(\d+) -(\d+)', open(f).read())
+              if hits:
+                  a, b, c = map(int, hits[-1]); w += a; d += b; l += c
+          n = w + d + l
+          score = (w + d / 2) / n if n else 0
+          use = n >= 300 and score > 0.53
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as s:
+              s.write(f'## Network vs current engine\n+{w} ={d} -{l} of {n} games, score {score:.1%}. Network {"accepted" if use else "rejected"}.\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as o:
+              o.write(f'use_net={"true" if use else "false"}\n')
+          EOF
+      - name: Fair match against full-strength Stockfish 19 (testing only)
+        env:
+          GAMES: ${{ inputs.sf_games || '20' }}
+          USE_NET: ${{ steps.pick.outputs.use_net }}
+        run: |
+          unzip -q tortoise-src.zip
+          cd tortoise
+          make -j"$(nproc)" tortoise match
+          mkdir -p cand sf
+          cp tortoise tortoise_weights.cfg cand/
+          if [ "$USE_NET" = true ]; then cp ../net/tortoise.nnue cand/; fi
+          curl -sSLf -o sf.tar.gz https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz
+          echo '9defc0d4e55d49c65a6d042f3e571a39fcea499ade6dbe741b53b8c65e03611f  sf.tar.gz' | sha256sum -c -
+          mkdir sfx && tar xzf sf.tar.gz -C sfx
+          cp "$(find sfx -type f -name 'stockfish*' -perm -u+x | head -1)" sf/stockfish
+          tools/match --a "$PWD/cand/tortoise" --b "$PWD/sf/stockfish" --games "$GAMES" --ms 500 --hash 64 --seed 19 --pgn sf19.pgn | tee sf19.log
+          { echo '## Against Stockfish 19, 1 thread, 64 MB, 500 ms (A = Tortoise)'; echo '```'; tail -3 sf19.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stockfish-match
+          path: tortoise/sf19.*

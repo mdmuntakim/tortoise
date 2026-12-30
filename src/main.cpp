@@ -1,6 +1,7 @@
 #include "board.hpp"
 #include "nnue.hpp"
 #include "search.hpp"
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -74,7 +75,7 @@ int main() {
             std::cout << "readyok\n" << std::flush;
         } else if (token == "setoption") {
             std::string name, val;
-            ss >> name; // "name"
+            ss >> name;
             std::string opt_name;
             while (ss >> token && token != "value") {
                 if (!opt_name.empty()) opt_name += " ";

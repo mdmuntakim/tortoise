@@ -1,6 +1,8 @@
 #include "search.hpp"
 #include "nnue.hpp"
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <iostream>
 
 namespace tortoise {
@@ -116,7 +118,6 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
     if (in_check) depth = std::max(1, depth + 1);
     if (depth <= 0) return quiescence(board, alpha, beta, ply);
 
-    // TT probe
     TTEntry& tte = tt_[board.key() % tt_.size()];
     Move tt_move = MOVE_NONE;
     if (tte.key == board.key()) {
@@ -130,13 +131,11 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
 
     Value static_eval = in_check ? -VALUE_INFINITE : NNUE::evaluate(board);
 
-    // Reverse futility pruning
     if (!pv_node && !in_check && depth <= 3 && std::abs(beta) < VALUE_MATE_IN_MAX_PLY) {
         Value margin = 120 * depth;
         if (static_eval - margin >= beta) return static_eval;
     }
 
-    // Null move pruning
     if (allow_null && !pv_node && !in_check && depth >= 3 && ply > 0 && static_eval >= beta) {
         StateInfo nst;
         board.do_null_move(nst);
@@ -161,7 +160,7 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
 
     Value best_score = -VALUE_INFINITE;
     Move best_move = list.moves[0];
-    uint8_t bound = 2; // alpha
+    uint8_t bound = 2;
 
     int legal_searched = 0;
     for (int i = 0; i < list.count; ++i) {
@@ -205,9 +204,9 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
             best_move = m;
             if (score > alpha) {
                 alpha = score;
-                bound = 1; // exact
+                bound = 1;
                 if (score >= beta) {
-                    bound = 3; // beta
+                    bound = 3;
                     if (is_quiet && ply < MAX_PLY) {
                         if (killers_[ply][0] != m) {
                             killers_[ply][1] = killers_[ply][0];

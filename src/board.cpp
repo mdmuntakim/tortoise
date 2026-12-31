@@ -558,6 +558,15 @@ bool Board::is_material_draw() const {
     int n_black = __builtin_popcountll(by_color_[BLACK]);
     if (n_white == 1 && n_black == 1) return true;
     if (n_white + n_black == 3 && (pieces(KNIGHT) || pieces(BISHOP))) return true;
+    if (n_white == 2 && n_black == 2) {
+        Bitboard wb = pieces(WHITE, BISHOP), bb = pieces(BLACK, BISHOP);
+        if (wb && bb) {
+            constexpr Bitboard LIGHT = 0x55AA55AA55AA55AAULL;
+            bool w_light = (wb & LIGHT) != 0;
+            bool b_light = (bb & LIGHT) != 0;
+            if (w_light == b_light) return true;
+        }
+    }
     return false;
 }
 

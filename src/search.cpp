@@ -124,6 +124,13 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
     if (ply > 0 && board.is_draw()) return VALUE_DRAW;
     if (ply >= MAX_PLY - 1) return NNUE::evaluate(board);
 
+    // Mate distance pruning: cut branches that cannot improve a found mate.
+    if (ply > 0) {
+        alpha = std::max<Value>(alpha, -VALUE_MATE + ply);
+        beta = std::min<Value>(beta, VALUE_MATE - ply - 1);
+        if (alpha >= beta) return alpha;
+    }
+
     bool pv_node = (beta - alpha) > 1;
     bool in_check = board.in_check();
 
@@ -141,6 +148,9 @@ Value Searcher::alpha_beta(Board& board, Value alpha, Value beta, int depth, int
             if (tte.bound == 2 && tt_score <= alpha) return tt_score;
         }
     }
+
+    // Internal iterative reduction when no TT move is available at high depth.
+    if (depth >= 4 && tt_move == MOVE_NONE && !in_check) depth--;
 
     Value static_eval = in_check ? -VALUE_INFINITE : NNUE::evaluate(board);
 

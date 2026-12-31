@@ -222,9 +222,11 @@ Value NNUE::classical_eval(const Board& board) {
     Bitboard w_pawns = board.pieces(WHITE, PAWN);
     Bitboard b_pawns = board.pieces(BLACK, PAWN);
 
-    for (int s = 0; s < SQUARE_NB; ++s) {
+    Bitboard occ = board.pieces(WHITE) | board.pieces(BLACK);
+    while (occ) {
+        int s = __builtin_ctzll(occ);
+        occ &= occ - 1;
         Piece p = board.piece_on(static_cast<Square>(s));
-        if (p == NO_PIECE) continue;
         Color c = color_of(p);
         PieceType pt = type_of(p);
         int idx = (c == WHITE) ? s : (s ^ 56);
@@ -299,6 +301,9 @@ Value NNUE::classical_eval(const Board& board) {
     int mg_score = mg[WHITE] - mg[BLACK];
     int eg_score = eg[WHITE] - eg[BLACK];
     Value score = (mg_score * mg_phase + eg_score * eg_phase) / 24;
+    // Damp evaluation toward draw as 50-move counter rises (fortress/endgame awareness).
+    int r50 = board.rule50();
+    if (r50 > 40) score = score * std::max(0, 100 - r50) / 60;
     return (board.side_to_move() == WHITE) ? (score + 10) : (-score + 10);
 }
 
@@ -310,10 +315,11 @@ Value NNUE::evaluate(const Board& board) {
     float acc[2][NNUE_HIDDEN_SIZE];
     std::memcpy(acc[0], weights_.bias, sizeof(weights_.bias));
     std::memcpy(acc[1], weights_.bias, sizeof(weights_.bias));
-    for (int s = 0; s < SQUARE_NB; ++s) {
-        const Square sq = static_cast<Square>(s);
+    Bitboard occ = board.pieces(WHITE) | board.pieces(BLACK);
+    while (occ) {
+        const Square sq = static_cast<Square>(__builtin_ctzll(occ));
+        occ &= occ - 1;
         const Piece p = board.piece_on(sq);
-        if (p == NO_PIECE) continue;
         const float* mine = weights_.ft[feature_index(us, p, sq)];
         const float* theirs = weights_.ft[feature_index(~us, p, sq)];
         for (int i = 0; i < NNUE_HIDDEN_SIZE; ++i) {

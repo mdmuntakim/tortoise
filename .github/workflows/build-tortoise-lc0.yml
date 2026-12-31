@@ -1,0 +1,58 @@
+name: Build Tortoise (Lc0 Engine Binary)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-tortoise-lc0:
+    name: Build Tortoise-Lc0 (Linux x86_64 Meson + OpenBLAS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout tortoise repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git meson ninja-build ccache libopenblas-dev zlib1g-dev python3-pip
+
+      - name: Fetch exact Lc0 commit and apply Tortoise patches
+        run: |
+          git clone https://github.com/LeelaChessZero/lc0.git lc0_src
+          git -C lc0_src checkout 0fc8cd5d729a9f27723e94a194302bc0ab789165
+          python3 lc0_patches/apply_tortoise_lc0.py lc0_src
+
+      - name: Configure with Meson
+        run: |
+          cd lc0_src
+          meson setup build/release \
+            --buildtype release \
+            -Dnative_arch=false \
+            -Dgtest=true \
+            -Dblas=true \
+            -Dlc0=true
+
+      - name: Compile Tortoise-Lc0 binary
+        run: |
+          ninja -C lc0_src/build/release
+          cp lc0_src/build/release/lc0 lc0_src/build/release/tortoise-lc0
+
+      - name: Run Lc0 Unit Tests
+        run: |
+          meson test -C lc0_src/build/release --print-errorlogs
+
+      - name: Verify UCI identity & benchmark
+        run: |
+          printf "uci\nisready\nquit\n" | ./lc0_src/build/release/tortoise-lc0 | tee uci.log
+          grep -q "id name Tortoise" uci.log
+          ./lc0_src/build/release/tortoise-lc0 benchmark --backend=random --num-positions=2 --movetime=2000 | tee bench.log
+
+      - name: Upload Tortoise-Lc0 Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tortoise-lc0-linux-x86_64
+          path: |
+            lc0_src/build/release/tortoise-lc0
+            uci.log
+            bench.log
